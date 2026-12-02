@@ -21,6 +21,8 @@ FEATURES = Path(__file__).resolve().with_name("features")
 VANESSA = WORK / "tools" / "vanessa-automation-single.epf"
 VANESSA_SHA256 = "d14080a8b87cebf907109d5acad6424a28dac644d12e13573315a80134f2ed48"
 
+EXPECTED_CASES = 22
+
 STARTUP_FLAGS = ["/DisableStartupDialogs", "/DisableStartupMessages"]
 
 
@@ -116,6 +118,7 @@ def _write_params(run_dir: Path, client_base: Path) -> Path:
     ]
     settings = {
         "projectpath": str(ROOT),
+        "GlobalVars": json.loads((run_dir / "fixtures.json").read_text(encoding="utf-8-sig")),
         "featurepath": str(FEATURES),
         "useaddin": False,
         "usethegherkinparserfromthevanessaextaddin": False,
@@ -126,6 +129,7 @@ def _write_params(run_dir: Path, client_base: Path) -> Path:
         "ВыполнитьСценарии": True,
         "ЗавершитьРаботуСистемы": True,
         "closetestclient": True,
+        "ЗакрыватьКлиентТестированияПринудительно": True,
         "stoponerror": True,
         "createlogs": True,
         "logpath": str(run_dir / "status.txt"),
@@ -173,6 +177,37 @@ def write_ui_result(path: Path, result: dict) -> None:
     temporary.replace(path)
 
 
+def fixture_session(executable: Path, base: Path, run_dir: Path, operation: str) -> None:
+    error_file = run_dir / "fixture-error.txt"
+    error_file.unlink(missing_ok=True)
+    result = subprocess.run([str(executable), "ENTERPRISE", "/F", str(base), "/N", "Администратор",
+                             "/C", f"FarmSmoke{operation}={run_dir}", *STARTUP_FLAGS,
+                             "/Out", str(run_dir / f"{operation.lower()}.log")], timeout=180, check=False)
+    if result.returncode or error_file.exists():
+        detail = error_file.read_text(encoding="utf-8-sig") if error_file.exists() else str(result.returncode)
+        raise RuntimeError(f"Ошибка {operation} фикстур: {detail}")
+    expected = run_dir / ("fixtures.json" if operation == "Prepare" else "cleanup.txt")
+    if not expected.is_file() or (operation == "Cleanup" and expected.read_text(encoding="utf-8-sig").strip() != "CLEAN"):
+        raise RuntimeError(f"Не получено подтверждение {operation} фикстур.")
+
+
+def close_fixture_clients(base: Path) -> None:
+    """Close only clients explicitly attached to this disposable base after a failed run."""
+    if sys.platform != "win32":
+        return
+    command = """
+$ErrorActionPreference = 'Stop'
+$quoted = '/F"' + $env:FARM_SMOKE_BASE + '"'
+$spaced = '/F "' + $env:FARM_SMOKE_BASE + '"'
+Get-CimInstance Win32_Process -Filter "Name='1cv8ct.exe' OR Name='1cv8c.exe'" |
+    Where-Object { $_.CommandLine -and ($_.CommandLine.Contains($quoted) -or $_.CommandLine.Contains($spaced)) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+"""
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                   env={**os.environ, "FARM_SMOKE_BASE": str(base)}, check=True, timeout=60,
+                   capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 def _run_suite(designer: Path, thin_client: Path, epf: Path, work: Path, publish=None) -> int:
     run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=work))
     print(f"Каталог прогона {run_dir}", flush=True)
@@ -183,6 +218,7 @@ def _run_suite(designer: Path, thin_client: Path, epf: Path, work: Path, publish
     _create_base(designer, client_base, run_dir / "create-farm.log", FIXTURE)
     _designer(designer, client_base, run_dir / "load.log", "/LoadConfigFromFiles", str(ROOT / "configuration"))
     _designer(designer, client_base, run_dir / "update.log", "/UpdateDBCfg")
+    _designer(designer, client_base, run_dir / "check.log", "/CheckConfig", "-Server", "-ThinClient", "-ThickClientManagedApplication")
     (client_base / "farm-vanessa-smoke.json").write_text(json.dumps({
         "kind": "farm-vanessa-smoke-v1", "base": str(client_base),
     }, ensure_ascii=False), encoding="utf-8")
@@ -192,47 +228,54 @@ def _run_suite(designer: Path, thin_client: Path, epf: Path, work: Path, publish
         "configuration": str(ROOT / "configuration"),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    manager_base = work / "manager"
-    if not (manager_base / "1Cv8.1CD").is_file():
-        _create_base(designer, manager_base, run_dir / "create-manager.log")
+    try:
+        fixture_session(designer, client_base, run_dir, "Prepare")
+        manager_base = work / "manager"
+        if not (manager_base / "1Cv8.1CD").is_file():
+            _create_base(designer, manager_base, run_dir / "create-manager.log")
 
-    params = _write_params(run_dir, client_base)
-    options = (
-        "StartFeaturePlayer;ShowMainForm;DisableFirstRunHelper;DisableLoadConfig;"
-        f"DisableUserSettingsLoader;DisableLoadTestClientsTable;VAParams={params}"
-    )
-    print("Открываю Vanessa Automation. При первом запуске 1С спросит разрешение открыть EPF.", flush=True)
-    if publish:
-        publish(status="running")
-    with (run_dir / "manager-process.log").open("w", encoding="utf-8") as process_log:
-        result = subprocess.run(
-            [
-                str(designer if sys.platform == "win32" else thin_client), "ENTERPRISE", "/F", str(manager_base),
-                "/L", "ru", "/TestManager", *STARTUP_FLAGS, "/Execute", str(epf),
-                "/Out", str(run_dir / "manager.log"), "/C", options,
-            ],
-            stdout=process_log,
-            stderr=subprocess.STDOUT,
-            check=False,
-            timeout=600,
+        params = _write_params(run_dir, client_base)
+        options = (
+            "StartFeaturePlayer;ShowMainForm;DisableFirstRunHelper;DisableLoadConfig;"
+            f"DisableUserSettingsLoader;DisableLoadTestClientsTable;VAParams={params}"
         )
+        print("Открываю Vanessa Automation. При первом запуске 1С спросит разрешение открыть EPF.", flush=True)
+        if publish:
+            publish(status="running")
+        with (run_dir / "manager-process.log").open("w", encoding="utf-8") as process_log:
+            result = subprocess.run(
+                [
+                    str(designer if sys.platform == "win32" else thin_client), "ENTERPRISE", "/F", str(manager_base),
+                    "/L", "ru", "/TestManager", *STARTUP_FLAGS, "/Execute", str(epf),
+                    "/Out", str(run_dir / "manager.log"), "/C", options,
+                ],
+                stdout=process_log,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=1200,
+            )
 
-    status_path = run_dir / "status.txt"
-    if not status_path.is_file():
-        raise RuntimeError(
-            f"Vanessa не записала статус. Код процесса 1С {result.returncode}. Журналы в {run_dir}"
-        )
-    status = int(status_path.read_text(encoding="utf-8-sig").strip())
-    cases = read_reports(run_dir / "junit")
-    if publish:
-        publish(cases=cases)
-    if status == 0:
-        validate_reports(run_dir / "junit")
+        status_path = run_dir / "status.txt"
+        if not status_path.is_file():
+            raise RuntimeError(
+                f"Vanessa не записала статус. Код процесса 1С {result.returncode}. Журналы в {run_dir}"
+            )
+        status = int(status_path.read_text(encoding="utf-8-sig").strip())
+        cases = read_reports(run_dir / "junit")
+        if publish:
+            publish(cases=cases)
+        if status == 0:
+            validate_reports(run_dir / "junit")
+        print(f"Код Vanessa Automation {status}. Журнал и JUnit в {run_dir}", flush=True)
+    finally:
+        close_fixture_clients(client_base)
+        if (client_base / "farm-smoke-fixtures.bin").exists():
+            fixture_session(designer, client_base, run_dir, "Cleanup")
     if publish:
         publish(status="passed" if status == 0 else "failed",
                 error="" if status == 0 else f"Vanessa завершилась с кодом {status}.")
-    print(f"Код Vanessa Automation {status}. Журнал и JUnit в {run_dir}", flush=True)
     return status
+
 
 
 def validate_reports(folder: Path) -> None:
@@ -247,9 +290,9 @@ def validate_reports(folder: Path) -> None:
         if any(root.findall(".//" + tag) for tag in ("failure", "error", "skipped")):
             raise RuntimeError("JUnit содержит ошибку или пропущенный сценарий.")
         cases.extend(root.findall(".//testcase"))
-    # Three product examples and four ordinary scenarios in this smoke suite.
-    if len(cases) != 7:
-        raise RuntimeError(f"Ожидалось 7 результатов JUnit, получено {len(cases)}.")
+    # Three product examples, four original scenarios and fifteen independent operations.
+    if len(cases) != EXPECTED_CASES:
+        raise RuntimeError(f"Ожидалось {EXPECTED_CASES} результатов JUnit, получено {len(cases)}.")
 
 
 def main() -> int:
@@ -262,7 +305,7 @@ def main() -> int:
     args = parser.parse_args()
 
     ui_path = None
-    receipt = {"status": "preparing", "cases": [], "total": 7, "error": "", "run_dir": ""}
+    receipt = {"status": "preparing", "cases": [], "total": EXPECTED_CASES, "error": "", "run_dir": ""}
     def publish(**changes):
         receipt.update(changes)
         if ui_path is not None:
